@@ -1,0 +1,32 @@
+models:
+  debaters:
+    - id: anthropic/claude-sonnet-4-5
+      name: Claude Sonnet
+    - id: openai/gpt-4o
+      name: GPT-4o
+    - id: google/gemini-pro-1.5
+      name: Gemini Pro
+    - id: deepseek/deepseek-chat
+      name: DeepSeek
+
+  judges:
+    - id: anthropic/claude-opus-4
+      name: Claude Opus
+    - id: openai/gpt-4o
+      name: GPT-4o Judge
+    - id: google/gemini-pro-1.5
+      name: Gemini Pro Judge
+
+rotation_state: .judge_rotation
+
+budget:
+  max_cost_per_session_usd: 1.00
+  max_tokens_per_response: 1500
+
+temperature:
+  debate: 0.7
+  judge: 0.3
+
+timeouts:
+  request_timeout_seconds: 60
+  max_retries: 2

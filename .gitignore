@@ -1,0 +1,5 @@
+.env
+.judge_rotation
+__pycache__/
+*.pyc
+.DS_Store

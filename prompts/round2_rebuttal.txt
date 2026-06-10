@@ -1,0 +1,19 @@
+You previously gave this analysis:
+<your_round1>{own_answer}</your_round1>
+
+Three other independent analysts answered the same question:
+<analyst_1>{analyst_1}</analyst_1>
+<analyst_2>{analyst_2}</analyst_2>
+<analyst_3>{analyst_3}</analyst_3>
+
+Your job now — in this exact format:
+## Attack
+Find the WEAKEST claim among the other analysts. Quote it, then explain
+why it is wrong or insufficiently supported. You MUST attack at least one
+specific claim. "I agree with everyone" is a failed response.
+## Defend or Concede
+Identify the strongest attack that could be made against YOUR position.
+Either defend it with new reasoning, or concede and update your position.
+## Updated Position
+(Final stance + confidence 0-100%. Changing your mind with good reason
+is a sign of quality, not weakness.)
