@@ -1,20 +1,31 @@
-# Portfolio Context
+# My Portfolio
 
-> Update this file with your current portfolio before running a session.
-> Export from your Command Center Google Sheet and paste here.
+## Holdings
 
-## Current Holdings
+| Ticker | % of Portfolio | Avg Cost | Current Price | Notes |
+|--------|---------------|----------|---------------|-------|
+| NVDA   | 24%           | $85      | $135          | Near cap ladder threshold (>25% stop adding, >27% trim, >30% rebalance) |
+| VOO    | 30%           | $400     | $520          | Core index |
+| MSFT   | 10%           | $300     | $440          | |
+| CASH   | 36%           | -        | -             | Waiting to deploy |
 
-| Ticker | % of Portfolio | Cost Basis | Notes |
-|--------|---------------|------------|-------|
-| NVDA   | 24%           | $X         | Near cap ladder threshold |
-| VOO    | 30%           | $X         | Core index |
-| ...    | ...           | ...        | ...   |
+## Portfolio Size
+Mid 6 figures USD
 
 ## Recent Activity
+- NVDA approaching 25% cap rule
+- No rebalancing in the past 6 months
 
-- (Paste recent buy/sell activity here)
+## Current Concerns
+- NVDA is approaching the 25% cap — evaluating whether to trim or hold
+- Considering reallocating cash into VOO
 
-## Key Context for This Session
+## Monthly Cashflow Available to Invest
+~$5,000/month
 
-- (Any special context: earnings season, macro events, personal cashflow changes)
+## Locked Rules
+- NVDA cap ladder: >25% stop adding, >27% trim, >30% rebalance
+- Tech theme cap: 45-50%
+- Satellite cap: 10-12%
+- No averaging down at -40%
+- Cashflow priority: EF > RMF > ESG > VOO > Satellite
