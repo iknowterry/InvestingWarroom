@@ -40,3 +40,40 @@ Round 1 (parallel): 4 debaters → blind independent analysis
 Round 2 (parallel): 4 debaters → see anonymized others → rebuttal
 Round 3:            rotating judge → verdict + dissent log
 ```
+
+## Telegram Bot
+
+Each AI model gets its own Telegram bot token so they post as distinct identities in your group.
+
+### Bot setup (one-time)
+
+1. Open [@BotFather](https://t.me/botfather) and create **6 bots** (1 orchestrator + 4 debaters + 1 judge)
+2. Add all 6 bots to a Telegram group and make them admins
+3. Get the group ID: add [@RawDataBot](https://t.me/rawdatabot) to the group, send any message, copy the `chat.id`
+4. Add all tokens + group ID to your `.env`
+
+### Run the bot
+
+```bash
+# Test without API credits
+python telegram_bot.py --dry-run
+
+# Live
+python telegram_bot.py
+```
+
+### Usage in Telegram
+
+In your group, send:
+```
+/debate Should I trim NVDA given it's at 24%?
+```
+
+The session flow:
+1. All 4 debater bots post Round 1 analysis simultaneously
+2. **90-second human injection window** — type anything in the group to inject your view into Round 2
+3. All 4 debater bots post Round 2 rebuttals (with your injection included)
+4. Judge bot posts the verdict + dissent log
+5. Report saved to `reports/`
+
+Set `INJECTION_WINDOW_SECONDS` in `.env` to adjust the injection window (default: 90s).
