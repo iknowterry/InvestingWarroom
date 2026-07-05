@@ -20,7 +20,6 @@ Architecture:
 
 import asyncio
 import os
-import textwrap
 import time
 from datetime import datetime
 from pathlib import Path
@@ -61,13 +60,42 @@ async def tg(client: httpx.AsyncClient, token: str, method: str, **kwargs) -> di
     return resp.json()
 
 
+def split_message(text: str, limit: int = 4000) -> list[str]:
+    """Split on paragraph boundaries to preserve formatting; hard-split as last resort."""
+    if len(text) <= limit:
+        return [text]
+    chunks = []
+    current = ""
+    for para in text.split("\n\n"):
+        candidate = f"{current}\n\n{para}" if current else para
+        if len(candidate) <= limit:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+            while len(para) > limit:
+                chunks.append(para[:limit])
+                para = para[limit:]
+            current = para
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 async def send(client: httpx.AsyncClient, token: str, chat_id: str, text: str, **kwargs) -> dict:
-    """Send a message, splitting if over Telegram's 4096-char limit."""
-    chunks = textwrap.wrap(text, 4000, break_long_words=False, replace_whitespace=False)
+    """Send a message, splitting if over Telegram's 4096-char limit.
+
+    Falls back to plain text if Telegram rejects the Markdown (models can emit
+    unbalanced */_ which makes parse_mode=Markdown fail with a 400).
+    """
     last = {}
-    for chunk in chunks:
-        last = await tg(client, token, "sendMessage", chat_id=chat_id, text=chunk,
-                        parse_mode="Markdown", **kwargs)
+    for chunk in split_message(text):
+        try:
+            last = await tg(client, token, "sendMessage", chat_id=chat_id, text=chunk,
+                            parse_mode="Markdown", **kwargs)
+        except httpx.HTTPStatusError:
+            last = await tg(client, token, "sendMessage", chat_id=chat_id, text=chunk,
+                            **kwargs)
         await asyncio.sleep(0.3)  # avoid hitting rate limits
     return last
 

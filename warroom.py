@@ -94,7 +94,7 @@ MODEL_PRICING = {
     "anthropic/claude-sonnet-4-5": {"input": 3.0, "output": 15.0},
     "anthropic/claude-opus-4": {"input": 15.0, "output": 75.0},
     "openai/gpt-4o": {"input": 5.0, "output": 15.0},
-    "google/gemini-pro-1.5": {"input": 3.5, "output": 10.5},
+    "google/gemini-2.5-pro": {"input": 1.25, "output": 10.0},
     "deepseek/deepseek-chat": {"input": 0.14, "output": 0.28},
 }
 
