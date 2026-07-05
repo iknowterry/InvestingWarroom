@@ -1,0 +1,359 @@
+# 🏛️ Council — Multi-Model Deliberation Engine
+## Build Blueprint v1.0
+
+> **Purpose of this document:** Complete, self-contained spec for building Council —
+> a topic-agnostic generalization of the proven "Investing Warroom" system.
+> Hand this to any developer or AI agent; no other context is required.
+> A working reference implementation exists at `iknowterry/investingwarroom`
+> (branch `claude/zen-cray-2rf5l1`) — reuse its pipeline code freely.
+
+---
+
+## 1. Concept
+
+**Council** lets multiple AI models from different labs deliberate on ANY question
+through a structured 3-round protocol, then delivers a verdict with an explicit
+map of where the models disagreed.
+
+### Why this beats asking one model
+
+| Problem with single model | How Council solves it |
+|---|---|
+| **Single-model blind spot** — one prior, one training distribution; confidently wrong with no way to self-detect | 4 models from 4 labs; correlated failure is far less likely |
+| **Sycophancy convergence** — models that see each other's answers (or the user's framing) drift toward agreement | Round 1 is blind by construction; no model sees anything but the question |
+| **False confidence** — a single answer hides uncertainty | The Dissent Log makes surviving disagreement the first-class output |
+
+### The protocol (unchanged from Warroom — it is proven)
+
+```
+                ┌─────────────────────────────────────┐
+                │   INPUT: question + context files    │
+                └──────────────────┬──────────────────┘
+        ┌──────────────┬───────────┴──────┬──────────────┐
+        ▼              ▼                  ▼              ▼
+   Model A         Model B           Model C         Model D      ROUND 1 — BLIND
+   (no model sees any other; parallel via asyncio.gather)         parallel
+        └──────────────┴────────┬────────┴──────────────┘
+                                ▼
+              [answers pooled + anonymized as "Analyst 1-4",
+               order shuffled per recipient]
+                                ▼
+              [OPTIONAL: human injection window — human
+               comments appended to every Round 2 prompt]
+        ┌──────────────┬────────┴─────────┬──────────────┐
+        ▼              ▼                  ▼              ▼
+   Model A         Model B           Model C         Model D      ROUND 2 — REBUTTAL
+   (must attack ≥1 claim; must defend or concede own position)    parallel
+        └──────────────┴────────┬────────┴──────────────┘
+                                ▼
+                         ┌────────────┐
+                         │   JUDGE    │                           ROUND 3 — SYNTHESIS
+                         │  (rotated, │
+                         │  never a   │
+                         │  debater)  │
+                         └─────┬──────┘
+                               ▼
+                 Verdict + Confidence + DISSENT LOG
+                 + preset-specific output sections
+```
+
+---
+
+## 2. What generalizes vs. what changes from Warroom
+
+**Keep identical (proven, do not redesign):**
+- 3-round pipeline with parallel async calls per round
+- Identity masking in Round 2 (anonymize + shuffle; never leak model names)
+- Judge rotation (round-robin state file; judge must not be a session debater)
+- Cost tracking per call + budget kill switch per session
+- Graceful degradation: a failed model is dropped with a note, session continues
+- Human injection window (from the Telegram layer)
+- Markdown report output
+
+**Change (Warroom hardcodes these for investing):**
+1. Domain profile (investor rules, risk tolerance) is baked inside the Round 1 prompt template → **extract to per-preset context files**
+2. Output schema (Position/Risk/Confidence; Action Items DO NOW/THIS WEEK/WATCH) → **configurable per preset**
+3. Single `portfolio_context.md` → **preset-scoped context directory**
+
+---
+
+## 3. Presets — the core new abstraction
+
+A preset is a folder. The engine is preset-agnostic; all domain knowledge lives here.
+
+```
+council/
+├── council.py                  # engine (port of warroom.py, ~500 lines)
+├── telegram_bot.py             # optional presentation layer (port from Warroom)
+├── config.yaml                 # global: models, budget, rotation
+├── .council_rotation           # judge rotation state
+├── .env                        # OPENROUTER_API_KEY (+ Telegram tokens if used)
+├── reports/                    # output: YYYY-MM-DD-{preset}-{slug}.md
+└── presets/
+    ├── general/                # fallback when no preset given
+    │   ├── preset.yaml
+    │   ├── round1.txt
+    │   ├── round2.txt
+    │   ├── round3_judge.txt
+    │   └── context.md          # optional standing context
+    ├── investing/              # = current Warroom, ported as a preset
+    ├── architecture-review/
+    ├── writing-critique/
+    └── research/
+```
+
+### preset.yaml
+
+```yaml
+name: architecture-review
+description: Review a technical design or architecture decision
+temperature:
+  debate: 0.7
+  judge: 0.3
+# Optional per-preset model override; omit to use global config.yaml lineup
+models: null
+# Context files injected into {context} in prompts (relative to preset dir)
+context_files:
+  - context.md
+# Judge output sections — used to validate the report has required sections
+judge_sections:
+  - Verdict
+  - Confidence
+  - Dissent Log
+  - Risks & Mitigations
+  - What Would Change This Verdict
+```
+
+### CLI
+
+```bash
+council "your question"                          # uses presets/general
+council --preset investing "Should I trim NVDA?"
+council --preset research "Is fusion energy investable before 2035?" --dry-run
+council --list-presets
+```
+
+---
+
+## 4. Prompt templates
+
+Placeholders the engine substitutes: `{context}`, `{question}`, `{own_answer}`,
+`{analyst_1}`, `{analyst_2}`, `{analyst_3}`, `{all_rounds}`, `{human_injections}`.
+
+### presets/general/round1.txt
+
+```
+You are an independent expert on a private advisory council.
+You will NOT see other members' opinions. Give YOUR independent view.
+
+<context>
+{context}
+</context>
+
+<question>
+{question}
+</question>
+
+Respond in EXACTLY this format:
+## Position
+(1-2 sentences: your clear stance)
+## Reasoning
+(3-5 bullet points max, each specific to THIS question — no generic filler)
+## Biggest Weakness In My Own View
+(1 honest weakness of your position)
+## Confidence
+(0-100% + one line why)
+
+Hard rules: Be specific. No hedging like "it depends" without saying on WHAT.
+```
+
+### presets/general/round2.txt
+
+```
+You previously gave this analysis:
+<your_round1>{own_answer}</your_round1>
+
+Three other independent experts answered the same question:
+<analyst_1>{analyst_1}</analyst_1>
+<analyst_2>{analyst_2}</analyst_2>
+<analyst_3>{analyst_3}</analyst_3>
+{human_injections}
+
+Your job now — in this exact format:
+## Attack
+Find the WEAKEST claim among the other analysts. Quote it, then explain why it
+is wrong or insufficiently supported. You MUST attack at least one specific
+claim. "I agree with everyone" is a failed response.
+## Defend or Concede
+Identify the strongest attack that could be made against YOUR position.
+Either defend it with new reasoning, or concede and update your position.
+## Updated Position
+(Final stance + confidence 0-100%. Changing your mind with good reason is a
+sign of quality, not weakness.)
+```
+
+`{human_injections}` renders as an empty string when there are none, or:
+
+```
+A human council member raised these points after Round 1 (address them):
+<human_input>
+- ...
+- ...
+</human_input>
+```
+
+> Note: inject human comments as a separate placeholder in the Round 2 template
+> (as above), NOT appended to each debater's Round 1 answer. Warroom appended to
+> `own_answer`, which pollutes what the model believes it previously said.
+
+### presets/general/round3_judge.txt
+
+```
+You are the presiding judge of an advisory council. Four experts debated in
+two rounds. Synthesize — do NOT add your own new analysis.
+
+<all_rounds>{all_rounds}</all_rounds>
+
+Produce EXACTLY this report:
+
+# Verdict
+(The council's answer in 2-3 sentences. If experts split, state the majority
+view AND the minority view explicitly.)
+
+# Confidence
+(0-100% — derived from agreement level + quality of surviving arguments)
+
+# Dissent Log  ⚠️ MOST IMPORTANT SECTION
+(Every point where experts genuinely disagreed after Round 2. For each: the
+two sides, who held them (Analyst N), and what evidence would resolve it.
+If there was NO real disagreement, state that explicitly — unanimous
+agreement among AI models is itself a warning sign worth noting.)
+
+# Recommended Next Steps
+(Concrete, each tagged: DO NOW / SOON / WATCH)
+
+# What Would Change This Verdict
+(2-3 specific triggers/invalidations)
+```
+
+---
+
+## 5. Global config.yaml
+
+```yaml
+models:
+  debaters:                       # exactly 4; diversity of labs is the point —
+    - id: anthropic/claude-sonnet-4-6   # verify current IDs at openrouter.ai/models
+      name: Claude
+    - id: openai/gpt-4o           # replace with current OpenAI mid-tier
+      name: GPT
+    - id: google/gemini-2.5-pro
+      name: Gemini
+    - id: deepseek/deepseek-chat  # open-weight lab for maximum prior diversity
+      name: DeepSeek
+  judges:                         # round-robin; skipped if same model debates this session
+    - id: anthropic/claude-opus-4
+      name: Claude Opus
+    - id: openai/gpt-4o
+      name: GPT Judge
+    - id: google/gemini-2.5-pro
+      name: Gemini Judge
+
+rotation_state: .council_rotation
+
+budget:
+  max_cost_per_session_usd: 1.00  # hard kill switch, checked between rounds
+  max_tokens_per_response: 1500
+
+timeouts:
+  request_timeout_seconds: 60
+  max_retries: 2                  # per model; exponential backoff 1s, 2s
+```
+
+Model tier guidance: debaters = mid-tier (independence matters more than raw
+capability), judge = large-tier (synthesis quality caps the output). For
+high-stakes sessions, allow `--tier flagship` to swap all debaters to
+flagship models (~$1-2/session vs ~$0.10-0.30).
+
+---
+
+## 6. Engine requirements (port from warroom.py)
+
+The reference implementation covers all of these; port, don't rewrite:
+
+1. **API layer:** OpenRouter only (`https://openrouter.ai/api/v1/chat/completions`,
+   OpenAI-compatible). One `call_model()` with retry + exponential backoff.
+   `usage` from each response feeds the cost tracker (pricing table per model
+   ID with a conservative default for unknown IDs).
+2. **Parallelism:** Rounds 1 and 2 fire all 4 calls via `asyncio.gather(...,
+   return_exceptions=True)`. Target: full session < 2 minutes.
+3. **Failure tolerance:** a model that errors/times out after retries is marked
+   failed; session continues with survivors; report notes who was absent.
+   Abort only if < 2 debaters survive Round 1.
+4. **Anonymization invariant:** Round 2 and Round 3 prompts must NEVER contain
+   model names — only "Analyst N". Shuffle analyst order per recipient.
+5. **Judge rotation:** integer index in state file; advance round-robin; skip
+   any judge whose model ID is a debater in this session. Write the state file
+   ONLY after a successful session (Warroom writes it early — fix this).
+6. **Budget guard:** accumulate estimated cost after each round; if over
+   `max_cost_per_session_usd`, stop and emit a partial report with what exists.
+7. **Empty context:** if the preset's context files are missing/empty, warn and
+   require explicit confirmation before running generic (never run silently).
+8. **Report:** `reports/YYYY-MM-DD-{preset}-{slug}.md` containing: metadata
+   (date, preset, question, judge, duration, cost), the full judge report,
+   then all Round 1 and Round 2 responses with model names revealed.
+9. **Dry-run mode:** `--dry-run` mocks all API responses so the full pipeline
+   is testable at zero cost. Build this FIRST.
+10. **Unanimity flag:** after the judge responds, check the Dissent Log section;
+    if it reports no disagreement, print/post a visible warning ("⚠️ Unanimous —
+    treat with suspicion; consider swapping model lineup").
+
+## 7. Telegram layer (optional, port from telegram_bot.py)
+
+- 1 orchestrator bot polls `getUpdates` for `/council [preset] question`.
+- N mouthpiece bot tokens (one per debater + judge) so each model posts as its
+  own identity in the group; missing tokens fall back to the orchestrator bot.
+- Human injection window between Rounds 1 and 2 (default 90s, env-configurable):
+  non-bot, non-command messages in the group are collected and passed to the
+  `{human_injections}` placeholder.
+- Send with `parse_mode=Markdown`, fall back to plain text on HTTP 400
+  (models emit unbalanced markdown). Split long messages on paragraph
+  boundaries at 4000 chars. Sleep ~300ms between sends (rate limits).
+- Session lock: one active session per group.
+
+## 8. Build order
+
+1. Scaffold + `presets/general` + config.yaml
+2. Engine with `--dry-run` mocks → verify full pipeline at zero cost
+3. Wire OpenRouter live; verify model IDs/pricing at openrouter.ai/models first
+4. Port `investing` preset from Warroom (its prompts/config are in the repo)
+5. Add 2-3 more presets (cheap: each is a folder of text files)
+6. Telegram layer last
+
+## 9. Acceptance tests
+
+- [ ] `council --dry-run "test"` completes 3 rounds, writes report, costs $0
+- [ ] Round 2/3 prompts contain no model names (grep the built prompts)
+- [ ] Kill one model ID (typo it) → session completes with 3 debaters + note
+- [ ] Judge never equals a session debater across ≥ 5 consecutive runs
+- [ ] Budget set to $0.001 → session halts with partial report
+- [ ] Same question, different presets → different output schemas
+- [ ] Telegram: human message during window appears in Round 2 responses
+- [ ] Unanimous session prints the suspicion warning
+
+## 10. Known pitfalls (learned building Warroom)
+
+- **Model IDs go stale.** Always verify against openrouter.ai/models at build
+  time; a wrong ID fails at runtime, not startup. Consider a `--check-models`
+  command that validates every configured ID against the OpenRouter models API.
+- **Telegram Markdown 400s** on unbalanced `*`/`_` — the plain-text fallback is
+  mandatory, not optional.
+- **Pricing table drift** — unknown model IDs must fall back to a conservative
+  default so the kill switch still works.
+- **Don't pollute `own_answer`** with human injections (see §4 note).
+- **Judge rotation state** should persist only on session success.
+
+---
+
+*Blueprint v1.0 — 2026-07-05 — distilled from the working Investing Warroom
+implementation (iknowterry/investingwarroom, branch claude/zen-cray-2rf5l1).*
