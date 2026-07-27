@@ -69,6 +69,17 @@ def get_judge(config: dict, debater_ids: list[str]) -> tuple[dict, int]:
         except ValueError:
             pass
 
+    # A judge that is also debating gets skipped. If that leaves one candidate,
+    # the same model judges every session and the rotation is rotation in name
+    # only — which is exactly the single-lab monopoly this is meant to prevent.
+    eligible = [j for j in judges if j["id"] not in debater_ids]
+    if len(eligible) < 2:
+        console.print(
+            f"  [yellow]⚠ Judge rotation is inactive: only {len(eligible)} of "
+            f"{len(judges)} judges are eligible (the rest also debate this "
+            f"session). Add judges that are not in the debater lineup.[/yellow]"
+        )
+
     # Round-robin, skip if judge model overlaps with any debater
     for offset in range(1, len(judges) + 1):
         candidate_index = (last_index + offset) % len(judges)
@@ -116,16 +127,29 @@ def slugify(text: str) -> str:
 # Cost tracking
 # ---------------------------------------------------------------------------
 
-# Rough per-token pricing (USD per 1M tokens) — update as needed
+# USD per 1M tokens, verified against openrouter.ai/models on 2026-07-27.
+# Prices drift; an entry that goes stale only skews the cost report, but a
+# MISSING entry falls back to DEFAULT_PRICING and warns (see estimate_cost).
 MODEL_PRICING = {
-    "anthropic/claude-sonnet-4-5": {"input": 3.0, "output": 15.0},
-    "anthropic/claude-opus-4": {"input": 15.0, "output": 75.0},
-    "openai/gpt-4o": {"input": 5.0, "output": 15.0},
-    "google/gemini-2.5-pro": {"input": 1.25, "output": 10.0},
-    "deepseek/deepseek-chat": {"input": 0.14, "output": 0.28},
+    # debaters
+    "anthropic/claude-sonnet-4.6": {"input": 3.0, "output": 15.0},
+    "openai/gpt-5.6-terra": {"input": 2.5, "output": 15.0},
+    "google/gemini-3.6-flash": {"input": 1.5, "output": 7.5},
+    "deepseek/deepseek-v4-pro": {"input": 0.435, "output": 0.87},
+    # judges
+    "anthropic/claude-opus-5": {"input": 5.0, "output": 25.0},
+    "openai/gpt-5.6-sol": {"input": 5.0, "output": 30.0},
+    "google/gemini-3.1-pro-preview": {"input": 2.0, "output": 12.0},
+    # common alternates
+    "anthropic/claude-fable-5": {"input": 10.0, "output": 50.0},
+    "anthropic/claude-haiku-4.5": {"input": 1.0, "output": 5.0},
+    "google/gemini-3.5-flash": {"input": 1.5, "output": 9.0},
+    "deepseek/deepseek-v4-flash": {"input": 0.09, "output": 0.18},
 }
 
-DEFAULT_PRICING = {"input": 5.0, "output": 15.0}
+# Deliberately on the expensive side: an unknown model should over-estimate so
+# the budget kill switch still bites, rather than under-count and sail past it.
+DEFAULT_PRICING = {"input": 5.0, "output": 25.0}
 
 
 _unpriced_models: set[str] = set()

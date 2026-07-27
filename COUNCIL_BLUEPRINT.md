@@ -241,23 +241,28 @@ agreement among AI models is itself a warning sign worth noting.)
 ## 5. Global config.yaml
 
 ```yaml
+# Verified against openrouter.ai/models on 2026-07-27 — RE-VERIFY at build time.
+# HARD RULE: no model may appear in both lists. A judge that also debates gets
+# skipped by the rotation, and if that leaves a single eligible judge, one model
+# silently judges every session — the exact single-lab monopoly rotation exists
+# to prevent. Assert this at startup and warn when fewer than 2 judges qualify.
 models:
-  debaters:                       # exactly 4; diversity of labs is the point —
-    - id: anthropic/claude-sonnet-4-6   # verify current IDs at openrouter.ai/models
-      name: Claude
-    - id: openai/gpt-4o           # replace with current OpenAI mid-tier
-      name: GPT
-    - id: google/gemini-2.5-pro
-      name: Gemini
-    - id: deepseek/deepseek-chat  # open-weight lab for maximum prior diversity
+  debaters:                            # exactly 4; lab diversity is the point
+    - id: anthropic/claude-sonnet-4.6  # $3 / $15 per 1M
+      name: Claude Sonnet
+    - id: openai/gpt-5.6-terra         # $2.50 / $15
+      name: GPT Terra
+    - id: google/gemini-3.6-flash      # $1.50 / $7.50
+      name: Gemini Flash
+    - id: deepseek/deepseek-v4-pro     # $0.435 / $0.87 — open-weight, different prior
       name: DeepSeek
-  judges:                         # round-robin; skipped if same model debates this session
-    - id: anthropic/claude-opus-4
+  judges:                              # round-robin; none overlap the debaters
+    - id: anthropic/claude-opus-5      # $5 / $25
       name: Claude Opus
-    - id: openai/gpt-4o
-      name: GPT Judge
-    - id: google/gemini-2.5-pro
-      name: Gemini Judge
+    - id: openai/gpt-5.6-sol           # $5 / $30
+      name: GPT Sol
+    - id: google/gemini-3.1-pro-preview  # $2 / $12
+      name: Gemini Pro
 
 rotation_state: .council_rotation
 
@@ -271,9 +276,16 @@ timeouts:
 ```
 
 Model tier guidance: debaters = mid-tier (independence matters more than raw
-capability), judge = large-tier (synthesis quality caps the output). For
-high-stakes sessions, allow `--tier flagship` to swap all debaters to
-flagship models (~$1-2/session vs ~$0.10-0.30).
+capability, and this tier runs 8 calls per session), judge = large-tier
+(synthesis quality caps the output). The lineup above costs roughly
+**$0.20-0.27 per session**, so a $1.00 cap only trips on a genuine runaway.
+For high-stakes sessions, allow `--tier flagship` to swap all debaters to
+flagship models (~$1-2/session).
+
+Ship a `--check-models` command that validates every configured ID against the
+OpenRouter models API and reports any missing from the pricing table. A wrong
+ID fails at call time rather than startup, and a missing price silently weakens
+the kill switch — both are cheap to catch up front.
 
 ---
 
@@ -308,7 +320,10 @@ The reference implementation covers all of these; port, don't rewrite:
    analyst they are attacking; it makes the judge's attribution far more reliable.
 5. **Judge rotation:** integer index in state file; advance round-robin; skip
    any judge whose model ID is a debater in this session. Write the state file
-   ONLY after a successful session (Warroom writes it early — fix this).
+   ONLY after a successful session. **Warn when fewer than 2 judges are
+   eligible** — Warroom shipped a config where 2 of 3 judges also debated, so
+   one model judged every session and nobody noticed, because the feature
+   degrades into looking like it works.
 6. **Budget guard:** accumulate estimated cost after each round; if over
    `max_cost_per_session_usd`, stop and emit a partial report with what exists.
 7. **Empty context:** if the preset's context files are missing/empty, warn and
