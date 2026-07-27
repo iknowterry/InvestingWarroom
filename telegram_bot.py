@@ -22,21 +22,20 @@ import asyncio
 import os
 import time
 from datetime import datetime
-from pathlib import Path
 
 import httpx
 from dotenv import load_dotenv
 
 from warroom import (
-    BASE_DIR,
     REPORTS_DIR,
     build_report,
-    call_model,
+    by_label,
     check_cost_budget,
+    commit_judge_rotation,
     get_judge,
     load_config,
     load_portfolio_context,
-    load_prompt,
+    looks_unanimous,
     run_round1,
     run_round2,
     run_round3,
@@ -178,29 +177,6 @@ async def collect_human_injections(
     return injections, offset - 1
 
 
-def inject_into_rebuttal_prompts(
-    round1_results: list[dict],
-    injections: list[str],
-) -> list[dict]:
-    """Append human injection block to each debater's round1 content so it flows into round2."""
-    if not injections:
-        return round1_results
-
-    injection_block = (
-        "\n\n---\n**Human committee member raised these points after Round 1 "
-        "(consider in your rebuttal):**\n"
-        + "\n".join(f"- {inj}" for inj in injections)
-    )
-
-    updated = []
-    for r in round1_results:
-        if r.get("content"):
-            updated.append({**r, "content": r["content"] + injection_block})
-        else:
-            updated.append(r)
-    return updated
-
-
 # ---------------------------------------------------------------------------
 # Telegram session runner
 # ---------------------------------------------------------------------------
@@ -216,7 +192,7 @@ async def run_telegram_session(
     debaters = config["models"]["debaters"]
     debater_ids = [d["id"] for d in debaters]
     bot_tokens = load_bot_tokens(config)
-    judge = get_judge(config, debater_ids)
+    judge, rotation_index = get_judge(config, debater_ids)
 
     portfolio_context = load_portfolio_context()
     if portfolio_context is None:
@@ -245,11 +221,11 @@ async def run_telegram_session(
         r1_cost = sum(r["cost"] for r in round1_results)
         total_cost += r1_cost
 
-        for i, result in enumerate(round1_results, start=1):
+        for result in by_label(round1_results):
             token = get_token_for(result["model"]["id"], bot_tokens, orchestrator_token)
             name = result["model"]["name"]
             if result.get("content"):
-                header = f"*Analyst {i} — {name}* (Round 1)\n\n"
+                header = f"*{result['label']} — {name}* (Round 1)\n\n"
                 await send(client, token, group_id, header + result["content"])
             else:
                 await send(client, orchestrator_token, group_id,
@@ -275,8 +251,6 @@ async def run_telegram_session(
             await send(client, orchestrator_token, group_id,
                 "➡️ No human input — proceeding to Round 2.")
 
-        round1_with_injection = inject_into_rebuttal_prompts(round1_results, injections)
-
         if not check_cost_budget(total_cost, config):
             await send(client, orchestrator_token, group_id,
                 f"🛑 Cost limit ${config['budget']['max_cost_per_session_usd']} exceeded. Stopping.")
@@ -286,15 +260,17 @@ async def run_telegram_session(
         await send(client, orchestrator_token, group_id,
             "🔥 *Round 2 — Rebuttal*\nAnalysts now see each other's views...")
 
-        round2_results = await run_round2(round1_with_injection, config, dry_run)
+        round2_results = await run_round2(
+            round1_results, config, dry_run, human_injections=injections
+        )
         r2_cost = sum(r.get("round2_cost", 0.0) for r in round2_results)
         total_cost += r2_cost
 
-        for i, result in enumerate(round2_results, start=1):
+        for result in by_label(round2_results):
             token = get_token_for(result["model"]["id"], bot_tokens, orchestrator_token)
             name = result["model"]["name"]
             if result.get("round2"):
-                header = f"*Analyst {i} — {name}* (Round 2)\n\n"
+                header = f"*{result['label']} — {name}* (Round 2)\n\n"
                 await send(client, token, group_id, header + result["round2"])
             else:
                 await send(client, orchestrator_token, group_id,
@@ -311,10 +287,18 @@ async def run_telegram_session(
 
         verdict, judge_cost = await run_round3(question, round2_results, judge, config, dry_run)
         total_cost += judge_cost
+        commit_judge_rotation(config, rotation_index)
 
         judge_token = get_token_for("__judge__", bot_tokens, orchestrator_token)
         await send(client, judge_token, group_id,
             f"*Judge: {judge['name']}*\n\n" + verdict)
+
+        if looks_unanimous(verdict):
+            await send(client, orchestrator_token, group_id,
+                "⚠️ *Unanimous verdict — treat with suspicion.*\n"
+                "No real disagreement usually means the lineup shares priors, "
+                "not that the answer is safe. Consider swapping in a model from "
+                "a different lab before acting on this.")
 
         # ---- Save report ----
         duration = time.time() - start_time
@@ -369,10 +353,15 @@ async def listen(dry_run: bool = False):
                     continue
 
                 text = msg.get("text", "").strip()
-                if not text.startswith("/debate"):
+                if not text.startswith("/"):
                     continue
 
-                question = text[len("/debate"):].strip()
+                # In a group with several bots Telegram sends "/debate@BotName ..."
+                head, _, rest = text.partition(" ")
+                if head.split("@")[0] != "/debate":
+                    continue
+
+                question = rest.strip()
                 if not question:
                     async with httpx.AsyncClient() as c:
                         await send(c, orchestrator_token, group_id,

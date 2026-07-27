@@ -53,7 +53,12 @@ def load_portfolio_context() -> Optional[str]:
     return content
 
 
-def get_judge(config: dict, debater_ids: list[str]) -> dict:
+def get_judge(config: dict, debater_ids: list[str]) -> tuple[dict, int]:
+    """Pick the next judge round-robin. Returns (judge, rotation_index).
+
+    Does NOT persist the rotation — call commit_judge_rotation() once the
+    session actually succeeds, so a crashed run doesn't burn a judge slot.
+    """
     rotation_file = BASE_DIR / config["rotation_state"]
     judges = config["models"]["judges"]
 
@@ -69,13 +74,35 @@ def get_judge(config: dict, debater_ids: list[str]) -> dict:
         candidate_index = (last_index + offset) % len(judges)
         candidate = judges[candidate_index]
         if candidate["id"] not in debater_ids:
-            rotation_file.write_text(str(candidate_index))
-            return candidate
+            return candidate, candidate_index
 
-    # Fallback: just pick next even if overlap
+    # Fallback: judge lineup fully overlaps the debaters — take the next one
     candidate_index = (last_index + 1) % len(judges)
-    rotation_file.write_text(str(candidate_index))
-    return judges[candidate_index]
+    return judges[candidate_index], candidate_index
+
+
+def commit_judge_rotation(config: dict, rotation_index: int) -> None:
+    (BASE_DIR / config["rotation_state"]).write_text(str(rotation_index))
+
+
+def assign_analyst_labels(results: list[dict]) -> list[dict]:
+    """Give each debater one anonymous label that holds for the whole session.
+
+    The mapping is shuffled so the label never reveals config order, but it is
+    fixed across Round 2, the judge prompt and the report — otherwise a debater
+    writing "Analyst 2 is wrong" points at a different model than the one the
+    judge knows as Analyst 2.
+    """
+    order = list(range(len(results)))
+    random.shuffle(order)
+    labelled = [dict(r) for r in results]
+    for label_num, idx in enumerate(order, start=1):
+        labelled[idx]["label"] = f"Analyst {label_num}"
+    return labelled
+
+
+def by_label(results: list[dict]) -> list[dict]:
+    return sorted(results, key=lambda r: r.get("label", ""))
 
 
 def slugify(text: str) -> str:
@@ -101,8 +128,20 @@ MODEL_PRICING = {
 DEFAULT_PRICING = {"input": 5.0, "output": 15.0}
 
 
+_unpriced_models: set[str] = set()
+
+
 def estimate_cost(model_id: str, usage: dict) -> float:
-    pricing = MODEL_PRICING.get(model_id, DEFAULT_PRICING)
+    pricing = MODEL_PRICING.get(model_id)
+    if pricing is None:
+        # Silent drift here would weaken the budget kill switch, so say it once.
+        if model_id not in _unpriced_models:
+            _unpriced_models.add(model_id)
+            console.print(
+                f"  [yellow]⚠ No pricing entry for {model_id} — "
+                f"cost estimate uses a generic default.[/yellow]"
+            )
+        pricing = DEFAULT_PRICING
     input_tokens = usage.get("prompt_tokens", 0)
     output_tokens = usage.get("completion_tokens", 0)
     return (input_tokens * pricing["input"] + output_tokens * pricing["output"]) / 1_000_000
@@ -188,11 +227,15 @@ async def call_model(
             )
             resp.raise_for_status()
             data = resp.json()
+            # OpenRouter reports upstream failures as HTTP 200 with an error body
+            if "choices" not in data:
+                raise ValueError(data.get("error", data))
             content = data["choices"][0]["message"]["content"]
             usage = data.get("usage", {})
             cost = estimate_cost(model_id, usage)
             return content, usage, cost
-        except (httpx.TimeoutException, httpx.HTTPStatusError) as e:
+        except (httpx.RequestError, httpx.HTTPStatusError,
+                ValueError, KeyError, IndexError) as e:
             if attempt < config["timeouts"]["max_retries"]:
                 await asyncio.sleep(2 ** attempt)
             else:
@@ -233,13 +276,25 @@ async def run_round1(
             content, usage, cost = raw
             results.append({"model": debater, "content": content, "cost": cost, "failed": False})
 
-    return results
+    return assign_analyst_labels(results)
+
+
+def format_human_injections(injections: list[str] | None) -> str:
+    if not injections:
+        return ""
+    joined = "\n".join(f"- {i}" for i in injections)
+    return (
+        "\nA human member of the committee raised these points after Round 1. "
+        "Address them alongside the other analysts:\n"
+        f"<human_input>\n{joined}\n</human_input>\n"
+    )
 
 
 async def run_round2(
     round1_results: list[dict],
     config: dict,
     dry_run: bool,
+    human_injections: list[str] | None = None,
 ) -> list[dict]:
     """Rebuttal round — each debater sees the others' anonymized Round 1 answers."""
     prompt_template = load_prompt("round2_rebuttal.txt")
@@ -250,28 +305,24 @@ async def run_round2(
         console.print("[yellow]⚠ Not enough models for rebuttal round.[/yellow]")
         return round1_results
 
-    async def build_rebuttal_prompt(own_result: dict) -> str:
-        own_answer = own_result["content"]
+    def build_rebuttal_prompt(own_result: dict) -> str:
         others = [r for r in active if r["model"]["id"] != own_result["model"]["id"]]
-        random.shuffle(others)  # shuffle to anonymize ordering bias
-
-        prompt = prompt_template.replace("{own_answer}", own_answer)
-        for idx, other in enumerate(others[:3], start=1):
-            prompt = prompt.replace(f"{{analyst_{idx}}}", other["content"] or "")
-
-        # Fill any unused analyst slots
-        for idx in range(len(others) + 1, 4):
-            prompt = prompt.replace(f"{{analyst_{idx}}}", "(No response — analyst unavailable)")
-
-        return prompt
+        blocks = []
+        for other in by_label(others):
+            tag = other["label"].lower().replace(" ", "_")
+            blocks.append(f"<{tag}>\n{other['content']}\n</{tag}>")
+        return (
+            prompt_template
+            .replace("{own_answer}", own_result["content"])
+            .replace("{other_analysts}", "\n\n".join(blocks))
+            .replace("{human_injections}", format_human_injections(human_injections))
+        )
 
     async with httpx.AsyncClient() as client:
-        tasks = []
-        prompts = []
-        for result in active:
-            p = await build_rebuttal_prompt(result)
-            prompts.append(p)
-            tasks.append(call_model(client, result["model"]["id"], p, config, temp, dry_run))
+        tasks = [
+            call_model(client, r["model"]["id"], build_rebuttal_prompt(r), config, temp, dry_run)
+            for r in active
+        ]
 
         results_raw = await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -307,8 +358,8 @@ async def run_round3(
 
     # Build the all_rounds context
     sections = [f"## Question\n{question}\n"]
-    for i, r in enumerate(round2_results, start=1):
-        name = f"Analyst {i}"
+    for r in by_label(round2_results):
+        name = r.get("label", "Analyst ?")
         r1 = r.get("content") or "(Round 1 unavailable)"
         r2 = r.get("round2") or "(Round 2 unavailable)"
         sections.append(f"### {name}\n\n**Round 1:**\n{r1}\n\n**Round 2:**\n{r2}")
@@ -361,8 +412,8 @@ def build_report(
         "",
     ]
 
-    for i, r in enumerate(round1_results, start=1):
-        lines.append(f"### Analyst {i} — {r['model']['name']}")
+    for r in by_label(round1_results):
+        lines.append(f"### {r.get('label', 'Analyst ?')} — {r['model']['name']}")
         if r.get("content"):
             lines.append(r["content"])
         else:
@@ -370,8 +421,8 @@ def build_report(
         lines.append("")
 
     lines += ["---", "", "## Round 2 — Rebuttal", ""]
-    for i, r in enumerate(round2_results, start=1):
-        lines.append(f"### Analyst {i} — {r['model']['name']}")
+    for r in by_label(round2_results):
+        lines.append(f"### {r.get('label', 'Analyst ?')} — {r['model']['name']}")
         if r.get("round2"):
             lines.append(r["round2"])
         else:
@@ -390,6 +441,25 @@ def build_report(
 # ---------------------------------------------------------------------------
 # Main entry point
 # ---------------------------------------------------------------------------
+
+NO_DISSENT_MARKERS = (
+    "no real disagreement", "no genuine disagreement", "no significant disagreement",
+    "unanimous", "all analysts agreed", "there was no disagreement",
+)
+
+
+def looks_unanimous(verdict: str) -> bool:
+    """Detect a verdict whose Dissent Log reports nothing — a warning sign per spec."""
+    lowered = verdict.lower()
+    start = lowered.find("# dissent log")
+    if start == -1:
+        return False
+    section = lowered[start:]
+    end = section.find("\n# ", 1)
+    if end != -1:
+        section = section[:end]
+    return any(marker in section for marker in NO_DISSENT_MARKERS)
+
 
 def check_cost_budget(total_cost: float, config: dict) -> bool:
     return total_cost <= config["budget"]["max_cost_per_session_usd"]
@@ -415,7 +485,7 @@ async def run_warroom(question: str, dry_run: bool = False):
             return
         portfolio_context = "No portfolio context provided. Give general investment analysis."
 
-    judge = get_judge(config, debater_ids)
+    judge, rotation_index = get_judge(config, debater_ids)
 
     console.print(Rule("[bold blue]⚔️  Investing Warroom[/bold blue]"))
     if dry_run:
@@ -466,6 +536,7 @@ async def run_warroom(question: str, dry_run: bool = False):
         progress.update(task, completed=True)
 
     total_cost += judge_cost
+    commit_judge_rotation(config, rotation_index)
     console.print(f"  [green]✓[/green] Verdict ready | Cost: ${judge_cost:.4f}")
 
     duration = time.time() - start_time
@@ -484,6 +555,16 @@ async def run_warroom(question: str, dry_run: bool = False):
     # ---- Display verdict ----
     console.print(Rule("[bold green]Verdict[/bold green]"))
     console.print(Markdown(verdict))
+
+    if looks_unanimous(verdict):
+        console.print(Panel(
+            "The Dissent Log reports no real disagreement. Unanimity across models "
+            "is itself a warning sign — it often means the lineup shares priors "
+            "rather than that the answer is safe. Consider swapping in a model "
+            "from a different lab before acting on this.",
+            title="⚠️  Unanimous verdict",
+            border_style="yellow",
+        ))
 
     # ---- Summary ----
     console.print(Rule())

@@ -283,15 +283,29 @@ The reference implementation covers all of these; port, don't rewrite:
 
 1. **API layer:** OpenRouter only (`https://openrouter.ai/api/v1/chat/completions`,
    OpenAI-compatible). One `call_model()` with retry + exponential backoff.
-   `usage` from each response feeds the cost tracker (pricing table per model
-   ID with a conservative default for unknown IDs).
+   Retry must cover the whole `httpx.RequestError` family (connect/read errors,
+   not just timeouts) AND malformed bodies — OpenRouter reports upstream
+   failures as **HTTP 200 with an `error` key and no `choices`**, so validate
+   the shape and treat a missing `choices` as retryable. `usage` from each
+   response feeds the cost tracker (pricing table per model ID, conservative
+   default for unknown IDs, and warn once when a default is used so budget
+   drift stays visible).
 2. **Parallelism:** Rounds 1 and 2 fire all 4 calls via `asyncio.gather(...,
    return_exceptions=True)`. Target: full session < 2 minutes.
 3. **Failure tolerance:** a model that errors/times out after retries is marked
    failed; session continues with survivors; report notes who was absent.
    Abort only if < 2 debaters survive Round 1.
 4. **Anonymization invariant:** Round 2 and Round 3 prompts must NEVER contain
-   model names — only "Analyst N". Shuffle analyst order per recipient.
+   model names — only "Analyst N". Assign each model ONE anonymous label per
+   session (shuffled once, so the label never mirrors config order) and reuse
+   that same label in Round 2, the judge prompt and the report.
+   **Do not re-shuffle per recipient.** If each debater sees a differently
+   ordered numbering, "Analyst 2 is wrong" in a rebuttal points at a different
+   model than the judge's Analyst 2, and the judge silently misattributes every
+   attack — which corrupts the Dissent Log, the product's whole point. Build
+   the other-analyst block dynamically into one `{other_analysts}` placeholder
+   rather than fixed `{analyst_1..3}` slots. Also instruct debaters to name the
+   analyst they are attacking; it makes the judge's attribution far more reliable.
 5. **Judge rotation:** integer index in state file; advance round-robin; skip
    any judge whose model ID is a debater in this session. Write the state file
    ONLY after a successful session (Warroom writes it early — fix this).
@@ -311,6 +325,10 @@ The reference implementation covers all of these; port, don't rewrite:
 ## 7. Telegram layer (optional, port from telegram_bot.py)
 
 - 1 orchestrator bot polls `getUpdates` for `/council [preset] question`.
+  **Parse the command as `head.split("@")[0]`** — in a group containing several
+  bots, Telegram clients send `/council@YourBotName ...`, and naive
+  `text[len("/council"):]` prepends `@YourBotName` to the question. Council
+  groups always have multiple bots, so this fires on the very first real use.
 - N mouthpiece bot tokens (one per debater + judge) so each model posts as its
   own identity in the group; missing tokens fall back to the orchestrator bot.
 - Human injection window between Rounds 1 and 2 (default 90s, env-configurable):
@@ -352,6 +370,12 @@ The reference implementation covers all of these; port, don't rewrite:
   default so the kill switch still works.
 - **Don't pollute `own_answer`** with human injections (see §4 note).
 - **Judge rotation state** should persist only on session success.
+- **Analyst labels must be session-stable** (see §6.4) — the most damaging bug
+  found in Warroom, because it fails silently and only degrades the Dissent Log.
+- **Telegram `/cmd@BotName`** parsing (see §7).
+- **Test the degraded path deliberately** — typo one model ID and confirm the
+  session still completes with the survivors and names the absentee in the
+  report. Failure tolerance that is never exercised tends not to work.
 
 ---
 
