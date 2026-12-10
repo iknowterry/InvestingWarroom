@@ -63,6 +63,8 @@ Mid 6 figures USD
 | | | | | | |
 
 ## Locked Rules
+- Long-term snowball strategy, 15-20 year horizon; drawdown tolerance -30%
+- No averaging down at -40%; cashflow priority EF > RMF > ESG > VOO > Satellite
 - NVDA cap ladder: >25% stop adding, >27% trim, >30% rebalance
 - Tech theme cap: 45-50%
 - Satellite cap: 10-12%
