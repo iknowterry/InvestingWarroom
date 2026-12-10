@@ -129,24 +129,19 @@ def slugify(text: str) -> str:
 # Cost tracking
 # ---------------------------------------------------------------------------
 
-# USD per 1M tokens, verified against openrouter.ai/models on 2026-07-27.
-# Prices drift; an entry that goes stale only skews the cost report, but a
-# MISSING entry falls back to DEFAULT_PRICING and warns (see estimate_cost).
+# USD per 1M tokens, verified against the OpenRouter catalog on 2026-12-10.
+# `--check-models` writes live prices to pricing.json, which takes precedence;
+# this table is the fallback for a fresh clone where pricing.json is absent.
 MODEL_PRICING = {
     # debaters
-    "anthropic/claude-sonnet-4.6": {"input": 3.0, "output": 15.0},
-    "openai/gpt-5.6-terra": {"input": 2.5, "output": 15.0},
-    "google/gemini-3.6-flash": {"input": 1.5, "output": 7.5},
-    "deepseek/deepseek-v4-pro": {"input": 0.435, "output": 0.87},
+    "anthropic/claude-sonnet-5.5": {"input": 2.0, "output": 10.0},
+    "openai/gpt-6.2-sol-pro": {"input": 2.0, "output": 10.0},
+    "google/gemini-4-neon": {"input": 3.0, "output": 15.0},
+    "deepseek/deepseek-v4-pro": {"input": 0.555, "output": 1.543},
     # judges
-    "anthropic/claude-opus-5": {"input": 5.0, "output": 25.0},
-    "openai/gpt-5.6-sol": {"input": 5.0, "output": 30.0},
-    "google/gemini-3.1-pro-preview": {"input": 2.0, "output": 12.0},
-    # common alternates
-    "anthropic/claude-fable-5": {"input": 10.0, "output": 50.0},
-    "anthropic/claude-haiku-4.5": {"input": 1.0, "output": 5.0},
-    "google/gemini-3.5-flash": {"input": 1.5, "output": 9.0},
-    "deepseek/deepseek-v4-flash": {"input": 0.09, "output": 0.18},
+    "anthropic/claude-fable-5.2": {"input": 8.0, "output": 40.0},
+    "openai/gpt-6.2-astra-pro": {"input": 8.0, "output": 40.0},
+    "google/gemini-4-carbon": {"input": 4.0, "output": 20.0},
 }
 
 # Deliberately on the expensive side: an unknown model should over-estimate so
