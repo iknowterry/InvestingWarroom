@@ -192,6 +192,15 @@ This is a mock — real analysis requires live API calls.
 ## Confidence
 75% — mock confidence for testing purposes."""
 
+MOCK_REBUTTAL_RESPONSE = """## Attack
+Mock attack: Analyst 2's claim is unsupported (dry run).
+
+## Defend or Concede
+Mock defence of my own position (dry run).
+
+## Updated Position
+Unchanged — 75% (dry run)."""
+
 MOCK_JUDGE_RESPONSE = """# Verdict
 This is a mock judge verdict. The 3-round pipeline executed successfully end-to-end.
 
@@ -212,6 +221,33 @@ No real disagreements — this is a dry-run with mock responses.
 3. A specific investment question"""
 
 
+class EmptyAnswer(RuntimeError):
+    """A model finished without producing any answer text."""
+
+
+# Visible to the judge and the reader: a cut-off answer must not pass as whole.
+TRUNCATION_MARK = "\n\n_[⚠ Answer cut off at the token limit — incomplete.]_"
+
+
+def reasoning_headroom(config: dict) -> int:
+    return int(config.get("reasoning", {}).get("headroom_tokens", 4500))
+
+
+def reasoning_params(model_id: str, config: dict) -> Optional[dict]:
+    """OpenRouter's unified `reasoning` field for this model, if any.
+
+    Models differ in what they honour: gemini-4-neon ignored a token budget
+    (4,904 used of 4,000) but respected `effort`. Hence per-model overrides.
+    """
+    r = config.get("reasoning", {})
+    params = r.get("overrides", {}).get(model_id, r.get("default"))
+    return dict(params) if params else None
+
+
+def reasoning_tokens(usage: dict) -> Optional[int]:
+    return (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+
+
 async def call_model(
     client: httpx.AsyncClient,
     model_id: str,
@@ -224,7 +260,12 @@ async def call_model(
     """Returns (content, usage, cost)"""
     if dry_run:
         await asyncio.sleep(0.5)  # simulate latency
-        mock = MOCK_JUDGE_RESPONSE if is_judge else MOCK_RESPONSE
+        if is_judge:
+            mock = MOCK_JUDGE_RESPONSE
+        elif "## Attack" in prompt:
+            mock = MOCK_REBUTTAL_RESPONSE
+        else:
+            mock = MOCK_RESPONSE
         return mock, {"prompt_tokens": 0, "completion_tokens": 0}, 0.0
 
     api_key = os.getenv("OPENROUTER_API_KEY")
@@ -237,12 +278,20 @@ async def call_model(
         "X-Title": "Investing Warroom",
     }
 
+    # Reasoning models spend hidden "thinking" tokens out of the same max_tokens
+    # as the answer. With the old flat 1500 cap, two of four debaters thought
+    # until the cap and returned no answer at all, and a third returned 194
+    # characters. Give thinking its own budget on top of the answer budget.
+    answer_budget = config["budget"]["max_tokens_per_response"]
+    reasoning = reasoning_params(model_id, config)
     payload = {
         "model": model_id,
         "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": config["budget"]["max_tokens_per_response"],
+        "max_tokens": answer_budget + reasoning_headroom(config),
         "temperature": temperature,
     }
+    if reasoning:
+        payload["reasoning"] = reasoning
 
     for attempt in range(config["timeouts"]["max_retries"] + 1):
         try:
@@ -257,10 +306,26 @@ async def call_model(
             # OpenRouter reports upstream failures as HTTP 200 with an error body
             if "choices" not in data:
                 raise ValueError(data.get("error", data))
-            content = data["choices"][0]["message"]["content"]
+            choice = data["choices"][0]
+            content = (choice.get("message") or {}).get("content") or ""
             usage = data.get("usage", {})
             cost = estimate_cost(model_id, usage)
+            if not content.strip():
+                # Not retried: the same request would think its way to the
+                # same empty answer and bill again.
+                raise EmptyAnswer(
+                    f"{model_id} returned no answer "
+                    f"(finish_reason={choice.get('finish_reason')}, "
+                    f"reasoning_tokens={reasoning_tokens(usage)}) — raise "
+                    f"reasoning.headroom_tokens or lower its effort"
+                )
+            if choice.get("finish_reason") == "length":
+                console.print(f"  [yellow]⚠ {model_id} hit the token limit — "
+                              f"its answer is cut off[/yellow]")
+                content += TRUNCATION_MARK
             return content, usage, cost
+        except EmptyAnswer:
+            raise
         except (httpx.RequestError, httpx.HTTPStatusError,
                 ValueError, KeyError, IndexError) as e:
             if attempt < config["timeouts"]["max_retries"]:
@@ -272,6 +337,25 @@ async def call_model(
 # ---------------------------------------------------------------------------
 # Pipeline rounds
 # ---------------------------------------------------------------------------
+
+# The headings each prompt demands. A model that drops them still "responds",
+# so without this check a malformed answer flows into the debate unnoticed.
+ROUND1_HEADINGS = ("## Position", "## Reasoning", "## Biggest Risk", "## Confidence")
+ROUND2_HEADINGS = ("## Attack", "## Defend or Concede", "## Updated Position")
+
+
+def flag_format_problems(results: list[dict], key: str,
+                         headings: tuple[str, ...], round_name: str) -> None:
+    for r in results:
+        text = r.get(key)
+        if not text:
+            continue
+        missing = [h for h in headings if h.lower() not in text.lower()]
+        if missing:
+            r.setdefault("format_issues", {})[round_name] = missing
+            console.print(f"  [yellow]⚠ {r['model']['name']} {round_name} answer "
+                          f"is missing: {', '.join(missing)}[/yellow]")
+
 
 async def run_round1(
     question: str,
@@ -303,6 +387,7 @@ async def run_round1(
             content, usage, cost = raw
             results.append({"model": debater, "content": content, "cost": cost, "failed": False})
 
+    flag_format_problems(results, "content", ROUND1_HEADINGS, "Round 1")
     return assign_analyst_labels(results)
 
 
@@ -370,6 +455,7 @@ async def run_round2(
             content, usage, cost = results_raw[active_idx]
             results.append({**result, "round2": content, "round2_cost": cost})
 
+    flag_format_problems(results, "round2", ROUND2_HEADINGS, "Round 2")
     return results
 
 
@@ -442,6 +528,8 @@ def build_report(
     for r in by_label(round1_results):
         lines.append(f"### {r.get('label', 'Analyst ?')} — {r['model']['name']}")
         if r.get("content"):
+            if "Round 1" in r.get("format_issues", {}):
+                lines.append(f"> ⚠ Missing sections: {', '.join(r['format_issues']['Round 1'])}\n")
             lines.append(r["content"])
         else:
             lines.append("_Model did not respond._")
@@ -451,6 +539,8 @@ def build_report(
     for r in by_label(round2_results):
         lines.append(f"### {r.get('label', 'Analyst ?')} — {r['model']['name']}")
         if r.get("round2"):
+            if "Round 2" in r.get("format_issues", {}):
+                lines.append(f"> ⚠ Missing sections: {', '.join(r['format_issues']['Round 2'])}\n")
             lines.append(r["round2"])
         else:
             lines.append("_Model did not respond in Round 2._")

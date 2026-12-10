@@ -33,6 +33,18 @@ rotation_state: .judge_rotation
 budget:
   max_cost_per_session_usd: 1.0
   max_tokens_per_response: 1500
+# The current lineup is all reasoning models: they spend hidden "thinking"
+# tokens from the same max_tokens as the answer. headroom_tokens is added on
+# top of budget.max_tokens_per_response so thinking cannot starve the answer.
+# Measured 2026-12-10: with no headroom, 2 of 4 debaters returned nothing.
+reasoning:
+  headroom_tokens: 4500
+  default:
+    max_tokens: 4000          # thinking budget, honoured by most models
+  overrides:
+    google/gemini-4-neon:
+      effort: low             # ignores a token budget (used 4,904 of 4,000)
+
 temperature:
   debate: 0.7
   judge: 0.3

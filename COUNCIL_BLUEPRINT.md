@@ -439,6 +439,16 @@ The reference implementation covers all of these; port, don't rewrite:
 - **Analyst labels must be session-stable** (see §6.4) — the most damaging bug
   found in Warroom, because it fails silently and only degrades the Dissent Log.
 - **Telegram `/cmd@BotName`** parsing (see §7).
+- **Reasoning models eat the answer budget.** Current models spend hidden
+  "thinking" tokens out of the same `max_tokens` as the answer. On the first live
+  run with a flat 1,500 cap, two of four debaters returned `content: null` and a
+  third returned 194 characters, cut off mid-sentence. The cut-off one still
+  counted as "responded". Required:
+  give thinking its own headroom on top of the answer budget; send OpenRouter's
+  `reasoning` field per model (some honour `max_tokens`, gemini-4-neon only
+  honoured `effort`); treat empty content as a non-retried failure; mark
+  `finish_reason: length` answers as truncated in the text the judge sees; and
+  check every answer for the headings its prompt demands.
 - **Test the degraded path deliberately** — typo one model ID and confirm the
   session still completes with the survivors and names the absentee in the
   report. Failure tolerance that is never exercised tends not to work.
