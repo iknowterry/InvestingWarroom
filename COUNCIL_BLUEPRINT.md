@@ -1,5 +1,5 @@
 # 🏛️ Council — Multi-Model Deliberation Engine
-## Build Blueprint v1.0
+## Build Blueprint v1.1
 
 > **Purpose of this document:** Complete, self-contained spec for building Council —
 > a topic-agnostic generalization of the proven "Investing Warroom" system.
@@ -241,28 +241,33 @@ agreement among AI models is itself a warning sign worth noting.)
 ## 5. Global config.yaml
 
 ```yaml
-# Verified against openrouter.ai/models on 2026-07-27 — RE-VERIFY at build time.
+# Lineup from the live OpenRouter catalog on 2026-12-10, chosen with
+# `--refresh-models` and reviewed by hand. RE-VERIFY at build time: the July
+# lineup was fully superseded within five months.
+# Not yet proven in a live session — the newer lines (neon, carbon, astra) have
+# no track record for following the Round 1/2 response format. Run one real
+# session and read every analyst's answer before trusting this lineup.
 # HARD RULE: no model may appear in both lists. A judge that also debates gets
 # skipped by the rotation, and if that leaves a single eligible judge, one model
 # silently judges every session — the exact single-lab monopoly rotation exists
 # to prevent. Assert this at startup and warn when fewer than 2 judges qualify.
 models:
-  debaters:                            # exactly 4; lab diversity is the point
-    - id: anthropic/claude-sonnet-4.6  # $3 / $15 per 1M
-      name: Claude Sonnet
-    - id: openai/gpt-5.6-terra         # $2.50 / $15
-      name: GPT Terra
-    - id: google/gemini-3.6-flash      # $1.50 / $7.50
-      name: Gemini Flash
-    - id: deepseek/deepseek-v4-pro     # $0.435 / $0.87 — open-weight, different prior
-      name: DeepSeek
-  judges:                              # round-robin; none overlap the debaters
-    - id: anthropic/claude-opus-5      # $5 / $25
-      name: Claude Opus
-    - id: openai/gpt-5.6-sol           # $5 / $30
-      name: GPT Sol
-    - id: google/gemini-3.1-pro-preview  # $2 / $12
-      name: Gemini Pro
+  debaters:                              # exactly 4; lab diversity is the point
+    - id: anthropic/claude-sonnet-5.5    # $2 / $10 per 1M
+      name: Claude Sonnet 5.5
+    - id: openai/gpt-6.2-sol-pro         # $2 / $10
+      name: GPT-6.2 Sol Pro
+    - id: google/gemini-4-neon           # $3 / $15
+      name: Gemini 4 Neon
+    - id: deepseek/deepseek-v4-pro       # $0.555 / $1.543 — open-weight, different prior
+      name: DeepSeek V4 Pro
+  judges:                                # round-robin; none overlap the debaters
+    - id: anthropic/claude-fable-5.2     # $8 / $40
+      name: Claude Fable 5.2
+    - id: openai/gpt-6.2-astra-pro       # $8 / $40
+      name: GPT-6.2 Astra Pro
+    - id: google/gemini-4-carbon         # $4 / $20
+      name: Gemini 4 Carbon
 
 rotation_state: .council_rotation
 
@@ -278,7 +283,8 @@ timeouts:
 Model tier guidance: debaters = mid-tier (independence matters more than raw
 capability, and this tier runs 8 calls per session), judge = large-tier
 (synthesis quality caps the output). The lineup above costs roughly
-**$0.20-0.27 per session**, so a $1.00 cap only trips on a genuine runaway.
+**$0.32 per session with the most expensive judge**, so a $1.00 cap only trips
+on a genuine runaway.
 For high-stakes sessions, allow `--tier flagship` to swap all debaters to
 flagship models (~$1-2/session).
 
@@ -298,9 +304,29 @@ A corrupt or missing state file must read as stale, and an unreachable catalog
 must warn and let the session proceed — never block a run on the network.
 
 **Propose a lineup — a judgement call, so never write without consent.** Pick
-the newest qualifying model per lab (filter out non-`text->text` modality,
-context under ~32k, and unpriced models), print a diff with prices, and require
-confirmation. Refuse outright to write fewer than 2 debaters or 2 judges, and
+the newest qualifying model per lab, print a diff with prices and the estimated
+worst-case session cost against the cap, and require confirmation.
+
+"Qualifying" needs more filtering than it looks. Warroom's first live proposal
+(December 2026) picked `:batch` variants as debaters and an image generator as a
+debater. Every filter below exists because of a model that was in the live
+catalog:
+
+- **Output modality must be exactly `text`.** Matching any modality that contains
+  `->text` let through `text+image->text+image`, which is Google's image model.
+- **Skip `:` variants** such as `:batch`, `:tee` and `:free`. These are delivery
+  modes of a model that is already listed, often at half price. That is how they
+  slipped under the debater price cap.
+- **Skip dated snapshots** ending in `-MMDD`. Prefer the moving alias.
+- **Debater price floor as well as a cap.** With only a cap, "newest under $20"
+  chose the lab's small model (Haiku), because it shipped after the mid-tier one.
+  A $1/1M-output floor fixes this, and the open-weight lab's pro model still clears it.
+- **Exclude specialised lines by name pattern**: cyber, omni, vision, tts,
+  embed, guard, search, nano-banana, `-exp`. Keep the list in config.
+- Context under ~32k and unpriced (`-1`) models are out, as before.
+- Break ties between same-day releases deterministically (shortest id first).
+
+Turn each of these into a regression test built from a mocked catalog. Refuse outright to write fewer than 2 debaters or 2 judges, and
 warn when a lab has no candidate. State plainly in the prompt why a human must
 look: recency is a proxy, and a model that ignores the response format, is a
 preview about to be pulled, or reasons in a debate-unfriendly way produces a
@@ -419,5 +445,7 @@ The reference implementation covers all of these; port, don't rewrite:
 
 ---
 
-*Blueprint v1.0 — 2026-07-05 — distilled from the working Investing Warroom
-implementation (iknowterry/investingwarroom, branch claude/zen-cray-2rf5l1).*
+*Blueprint v1.1 — 2026-12-10 — distilled from the working Investing Warroom
+implementation (iknowterry/investingwarroom, branch claude/zen-cray-2rf5l1).
+v1.1: December 2026 model lineup; proposal filters learned from the first live
+catalog run.*
