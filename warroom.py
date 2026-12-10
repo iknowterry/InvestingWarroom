@@ -575,6 +575,18 @@ def refresh_models(config: dict, assume_yes: bool = False) -> None:
             table.add_row(role, m["id"], f"{m['in']:.2f}", f"{m['out']:.2f}", mark)
     console.print(table)
 
+    # Same token shape as a real session: 2 debate rounds, then one judge call.
+    def _cost(m, tin, tout):
+        return (tin * m["in"] + tout * m["out"]) / 1_000_000
+    debate = sum(_cost(m, 2000, 1200) + _cost(m, 6000, 1200)
+                 for m in proposal["debaters"])
+    worst = debate + max((_cost(j, 14000, 1500) for j in proposal["judges"]),
+                         default=0.0)
+    cap = config["budget"]["max_cost_per_session_usd"]
+    colour = "green" if worst < cap * 0.75 else "yellow" if worst < cap else "red"
+    console.print(f"Estimated session cost (worst-case judge): "
+                  f"[{colour}]${worst:.3f}[/{colour}]  (cap ${cap:.2f})")
+
     dropped = current - proposed
     if dropped:
         console.print(f"[yellow]Dropped:[/yellow] {', '.join(sorted(dropped))}")

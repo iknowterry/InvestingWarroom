@@ -19,6 +19,7 @@ Two jobs, deliberately kept apart:
 
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -28,6 +29,11 @@ import httpx
 BASE_DIR = Path(__file__).parent
 CATALOG_URL = "https://openrouter.ai/api/v1/models"
 PRICING_OVERRIDES = BASE_DIR / "pricing.json"
+
+# Domain-specialised or experimental lines that can be the newest in a lab
+# without being a general reasoner.
+DEFAULT_EXCLUDES = ["cyber", "-exp", "vision", "nano-banana", "omni",
+                    "tts", "embed", "guard", "search", "image", "audio"]
 
 
 # ---------------------------------------------------------------------------
@@ -69,8 +75,28 @@ def lab_of(model_id: str) -> str:
 
 
 def is_text_chat(model: dict) -> bool:
-    mod = ((model.get("architecture") or {}).get("modality") or "")
-    return "text" in mod and "->text" in mod.replace(" ", "")
+    """Output must be text only. "->text+image" is an image generator that
+    also captions — it passed the old substring check and got proposed as a
+    debater on the first live run."""
+    mod = ((model.get("architecture") or {}).get("modality") or "").replace(" ", "")
+    if "->" not in mod:
+        return False
+    inputs, output = mod.split("->", 1)
+    return output == "text" and "text" in inputs.split("+")
+
+
+# ":batch", ":tee", ":free", ":extended" … are delivery variants of a model
+# already in the catalog, often at a different price — not distinct models.
+# A trailing -MMDD is a pinned snapshot; prefer the moving alias.
+_SNAPSHOT = re.compile(r"-\d{4}$")
+
+
+def is_canonical(model_id: str, exclude_patterns: list[str]) -> bool:
+    if ":" in model_id:
+        return False
+    if _SNAPSHOT.search(model_id):
+        return False
+    return not any(p in model_id for p in exclude_patterns)
 
 
 # ---------------------------------------------------------------------------
@@ -197,11 +223,15 @@ def propose_lineup(config: dict, catalog: list[dict]) -> dict:
     opts = config.get("model_refresh", {})
     labs = opts.get("labs", ["anthropic", "openai", "google", "deepseek"])
     deb_max = float(opts.get("debater_output_price_max", 20.0))
+    # Without a floor, "newest under the cap" picks the lab's small model
+    # whenever it ships after the mid-tier one (Haiku over Sonnet).
+    deb_min = float(opts.get("debater_output_price_min", 1.0))
     judge_min = float(opts.get("judge_output_price_min", 12.0))
+    exclude = opts.get("exclude_patterns", DEFAULT_EXCLUDES)
 
     usable = []
     for m in catalog:
-        if not is_text_chat(m):
+        if not is_text_chat(m) or not is_canonical(m["id"], exclude):
             continue
         p = price_per_1m(m)
         if not p:
@@ -213,17 +243,19 @@ def propose_lineup(config: dict, catalog: list[dict]) -> dict:
                        "in": p[0], "out": p[1]})
 
     def newest(pool):
-        return sorted(pool, key=lambda x: x["created"], reverse=True)
+        # same-day releases tie on `created`; the shorter id is the base model
+        return sorted(pool, key=lambda x: (-x["created"], len(x["id"]), x["id"]))
 
     debaters, judges, notes = [], [], []
 
     for lab in labs:
-        pool = [m for m in usable if m["lab"] == lab and m["out"] <= deb_max]
+        pool = [m for m in usable
+                if m["lab"] == lab and deb_min <= m["out"] <= deb_max]
         if pool:
             debaters.append(newest(pool)[0])
         else:
-            notes.append(f"no debater candidate for '{lab}' under "
-                         f"${deb_max:.0f}/1M output")
+            notes.append(f"no debater candidate for '{lab}' between "
+                         f"${deb_min:g} and ${deb_max:g}/1M output")
 
     chosen = {d["id"] for d in debaters}
     for lab in labs:
