@@ -15,6 +15,8 @@ from typing import Optional
 import httpx
 import yaml
 from dotenv import load_dotenv
+
+import model_registry
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
@@ -155,8 +157,14 @@ DEFAULT_PRICING = {"input": 5.0, "output": 25.0}
 _unpriced_models: set[str] = set()
 
 
+def resolved_pricing(model_id: str) -> Optional[dict]:
+    """pricing.json (refreshed from OpenRouter) wins over the baked-in table."""
+    return model_registry.load_pricing_overrides().get(model_id) \
+        or MODEL_PRICING.get(model_id)
+
+
 def estimate_cost(model_id: str, usage: dict) -> float:
-    pricing = MODEL_PRICING.get(model_id)
+    pricing = resolved_pricing(model_id)
     if pricing is None:
         # Silent drift here would weaken the budget kill switch, so say it once.
         if model_id not in _unpriced_models:
@@ -485,15 +493,153 @@ def looks_unanimous(verdict: str) -> bool:
     return any(marker in section for marker in NO_DISSENT_MARKERS)
 
 
+# ---------------------------------------------------------------------------
+# Model freshness
+# ---------------------------------------------------------------------------
+
+# Prepended whenever --refresh-models rewrites config.yaml, because yaml.safe_dump
+# discards comments and this one is load-bearing.
+CONFIG_HEADER = """\
+# Lineup written by `warroom.py --refresh-models`.
+#
+# HARD RULE: no model may appear in both `debaters` and `judges`. A judge that
+# also debates is skipped by the rotation, and if that leaves one eligible
+# judge, the same model silently judges every session — the single-lab monopoly
+# the rotation exists to prevent. Warroom shipped with exactly that bug.
+#
+# Debaters are mid-tier: independence across labs matters more than raw
+# capability, and this round runs 8 calls per session. The judge is large-tier
+# because synthesis quality caps the whole report.
+#
+# `warroom.py --check-models` re-verifies IDs and refreshes pricing.json
+# without changing which models are used.
+
+"""
+
+def check_models(config: dict, quiet: bool = False) -> Optional[dict]:
+    """Verify the lineup against OpenRouter and refresh pricing.json.
+
+    Safe to run unattended: it never changes which models are used, only what
+    we believe they cost and whether they still exist. Returns None if the
+    catalog could not be reached — a network problem must not block a session.
+    """
+    try:
+        catalog = model_registry.fetch_catalog()
+    except Exception as e:
+        console.print(f"  [yellow]⚠ Could not reach the OpenRouter catalog "
+                      f"({type(e).__name__}); keeping local pricing.[/yellow]")
+        return None
+
+    report = model_registry.verify(config, catalog, MODEL_PRICING)
+    model_registry.write_pricing_overrides(catalog, config)
+    model_registry.record_check(config)
+
+    for entry in report["missing"]:
+        console.print(f"  [red]✗ {entry.get('name', entry['id'])} "
+                      f"({entry['id']}) is no longer in the catalog — calls to "
+                      f"it will fail.[/red]")
+    for item in report["repriced"]:
+        console.print(
+            f"  [yellow]↻ {item['name']} price moved: "
+            f"${item['was']['input']:.2f}/${item['was']['output']:.2f} → "
+            f"${item['now']['input']:.2f}/${item['now']['output']:.2f} "
+            f"per 1M[/yellow]"
+        )
+    if not quiet and not report["missing"] and not report["repriced"]:
+        console.print(f"  [green]✓[/green] all {len(report['ok'])} models "
+                      f"current, pricing unchanged")
+    return report
+
+
+def refresh_models(config: dict, assume_yes: bool = False) -> None:
+    """Propose a new lineup and write config.yaml only once a human agrees."""
+    try:
+        catalog = model_registry.fetch_catalog()
+    except Exception as e:
+        console.print(f"[red]Could not reach the OpenRouter catalog: {e}[/red]")
+        return
+
+    proposal = model_registry.propose_lineup(config, catalog)
+    block = model_registry.lineup_to_config_block(proposal)
+    current = {m["id"] for m in model_registry.configured_models(config)}
+    proposed = {m["id"] for m in block["debaters"] + block["judges"]}
+
+    table = Table(title="Proposed lineup", show_lines=False)
+    table.add_column("Role"); table.add_column("Model ID")
+    table.add_column("In $/1M", justify="right")
+    table.add_column("Out $/1M", justify="right"); table.add_column("")
+    for role, models in (("debater", proposal["debaters"]),
+                         ("judge", proposal["judges"])):
+        for m in models:
+            mark = "" if m["id"] in current else "[green]NEW[/green]"
+            table.add_row(role, m["id"], f"{m['in']:.2f}", f"{m['out']:.2f}", mark)
+    console.print(table)
+
+    dropped = current - proposed
+    if dropped:
+        console.print(f"[yellow]Dropped:[/yellow] {', '.join(sorted(dropped))}")
+    for note in proposal["notes"]:
+        console.print(f"[yellow]⚠ {note}[/yellow]")
+
+    if len(block["debaters"]) < 2 or len(block["judges"]) < 2:
+        console.print("[red]Refusing to write: a lineup needs at least 2 "
+                      "debaters and 2 judges to be worth running.[/red]")
+        return
+    if proposed == current:
+        console.print("[green]Lineup already matches the catalog — "
+                      "nothing to change.[/green]")
+        model_registry.record_check(config)
+        return
+
+    console.print(
+        "\n[bold]Read this before accepting.[/bold] Picking the newest model "
+        "per lab is a guess: a model may ignore the response format, be a "
+        "preview that gets pulled, or reason in a way that suits debate badly. "
+        "None of that shows up as an error — the report still looks fine."
+    )
+    if not assume_yes:
+        if input("Write this lineup to config.yaml? [y/N]: ").strip().lower() != "y":
+            console.print("[yellow]Left config.yaml unchanged.[/yellow]")
+            return
+
+    path = BASE_DIR / "config.yaml"
+    raw = yaml.safe_load(path.read_text())
+    raw["models"] = block
+    # safe_dump drops every comment, and one of those comments is the rule that
+    # keeps the judge-overlap bug from coming back. Re-attach it explicitly.
+    path.write_text(CONFIG_HEADER + yaml.safe_dump(
+        raw, sort_keys=False, allow_unicode=True))
+    model_registry.write_pricing_overrides(catalog, raw)
+    model_registry.record_check(raw)
+    console.print(f"[green]✓ Wrote {path.name}.[/green] Run a --dry-run, then "
+                  f"one real session, and read the responses: a model that "
+                  f"breaks the format shows up there, not in an error.")
+
+
 def check_cost_budget(total_cost: float, config: dict) -> bool:
     return total_cost <= config["budget"]["max_cost_per_session_usd"]
 
 
-async def run_warroom(question: str, dry_run: bool = False):
+async def run_warroom(question: str, dry_run: bool = False,
+                      skip_model_check: bool = False):
     start_time = time.time()
     config = load_config()
     debaters = config["models"]["debaters"]
     debater_ids = [d["id"] for d in debaters]
+
+    # Model IDs and prices drift. Verify and reprice automatically once the
+    # lineup goes stale, but never swap models behind the user's back.
+    refresh_cfg = config.get("model_refresh", {})
+    if (refresh_cfg.get("auto_check", True) and not dry_run
+            and not skip_model_check and model_registry.is_stale(config)):
+        age = model_registry.age_days(config)
+        when = "never checked" if age is None else f"last checked {age} days ago"
+        console.print(f"[dim]Lineup {when} — verifying against "
+                      f"OpenRouter…[/dim]")
+        report = check_models(config, quiet=True)
+        if report and report["missing"]:
+            console.print("[yellow]Run [bold]--refresh-models[/bold] to pick "
+                          "replacements.[/yellow]")
 
     # Portfolio context check
     portfolio_context = load_portfolio_context()
@@ -610,13 +756,46 @@ def main():
         "--dry-run", action="store_true",
         help="Mock API responses — test pipeline without spending credits"
     )
+    parser.add_argument(
+        "--check-models", action="store_true",
+        help="Verify the lineup still exists and refresh pricing (no swaps)"
+    )
+    parser.add_argument(
+        "--refresh-models", action="store_true",
+        help="Propose an updated lineup from the live catalog, then confirm"
+    )
+    parser.add_argument(
+        "--skip-model-check", action="store_true",
+        help="Skip the automatic staleness check for this run"
+    )
+    parser.add_argument(
+        "--yes", action="store_true",
+        help="Accept the proposed lineup without prompting (use sparingly)"
+    )
     args = parser.parse_args()
+
+    if args.check_models or args.refresh_models:
+        config = load_config()
+        age = model_registry.age_days(config)
+        console.print(Rule("[bold blue]Model registry[/bold blue]"))
+        console.print(
+            f"Lineup last verified: "
+            f"{'never' if age is None else f'{age} days ago'}"
+            f"  (stale after {config.get('model_refresh', {}).get('max_age_days', 90)} days)\n"
+        )
+        if args.refresh_models:
+            refresh_models(config, assume_yes=args.yes)
+        else:
+            check_models(config)
+        return
 
     if not args.question:
         console.print("[red]Usage:[/red] warroom \"your question here\" [--dry-run]")
+        console.print("       warroom --check-models | --refresh-models")
         sys.exit(1)
 
-    asyncio.run(run_warroom(args.question, dry_run=args.dry_run))
+    asyncio.run(run_warroom(args.question, dry_run=args.dry_run,
+                            skip_model_check=args.skip_model_check))
 
 
 if __name__ == "__main__":

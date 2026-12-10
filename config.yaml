@@ -42,3 +42,11 @@ temperature:
 timeouts:
   request_timeout_seconds: 60
   max_retries: 2
+
+model_refresh:
+  state_file: .model_check
+  max_age_days: 90                 # auto verify + reprice once past this
+  auto_check: true                 # set false to never touch the network on a run
+  labs: [anthropic, openai, google, deepseek]
+  debater_output_price_max: 20.0    # USD per 1M output tokens
+  judge_output_price_min: 12.0

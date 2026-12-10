@@ -282,10 +282,35 @@ capability, and this tier runs 8 calls per session), judge = large-tier
 For high-stakes sessions, allow `--tier flagship` to swap all debaters to
 flagship models (~$1-2/session).
 
-Ship a `--check-models` command that validates every configured ID against the
-OpenRouter models API and reports any missing from the pricing table. A wrong
-ID fails at call time rather than startup, and a missing price silently weakens
-the kill switch — both are cheap to catch up front.
+### Model freshness (ship this — a lineup goes stale in months, not years)
+
+`GET https://openrouter.ai/api/v1/models` is public, needs no key, and returns
+every model with `id`, `created`, `context_length`, `architecture.modality` and
+`pricing` (per-token strings; `-1` means variable). Split the work by how safe
+it is to automate:
+
+**Verify + reprice — mechanical, safe to run unattended.** Does each configured
+ID still exist? Has its price moved? Write live prices to a `pricing.json` that
+the cost estimator prefers over the table in code, so a refresh fixes cost
+accounting without a code change. Store the last-checked timestamp in a state
+file and run this automatically once it exceeds `max_age_days` (90 is sensible).
+A corrupt or missing state file must read as stale, and an unreachable catalog
+must warn and let the session proceed — never block a run on the network.
+
+**Propose a lineup — a judgement call, so never write without consent.** Pick
+the newest qualifying model per lab (filter out non-`text->text` modality,
+context under ~32k, and unpriced models), print a diff with prices, and require
+confirmation. Refuse outright to write fewer than 2 debaters or 2 judges, and
+warn when a lab has no candidate. State plainly in the prompt why a human must
+look: recency is a proxy, and a model that ignores the response format, is a
+preview about to be pulled, or reasons in a debate-unfriendly way produces a
+report that still looks completely normal. That invisibility is the same failure
+class as the judge-overlap and analyst-label bugs — assume any lineup change can
+degrade quality silently and make a person sign off.
+
+If the tool rewrites the config file, remember that a YAML dump discards every
+comment. Re-attach the load-bearing ones (above all the no-overlap rule) in the
+written output, or the next reader loses the reason the rule exists.
 
 ---
 

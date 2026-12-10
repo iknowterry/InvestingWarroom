@@ -33,6 +33,31 @@ Edit `config.yaml` to change models, budget limits, and timeouts.
 - `models.debaters`: 4 models that debate blind in Round 1
 - `models.judges`: rotated each session (skips if same model as a debater)
 
+## Keeping the model lineup current
+
+Model IDs and prices drift, and a retired ID fails at call time rather than
+startup. Two commands, split by how safe they are:
+
+```bash
+python warroom.py --check-models     # verify IDs still exist + refresh pricing
+python warroom.py --refresh-models   # propose a new lineup, then confirm
+```
+
+`--check-models` never changes which models run — it only updates
+`pricing.json` and reports anything retired or repriced. A normal session runs
+this automatically once the lineup is more than `max_age_days` old (90 by
+default); if the catalog is unreachable it warns and carries on rather than
+blocking the session. Use `--skip-model-check` to suppress it, or set
+`model_refresh.auto_check: false`.
+
+`--refresh-models` picks the newest qualifying model per lab and shows a diff,
+but **never writes without confirmation**. Picking by recency is a guess: a
+model can ignore the response format, be a preview that gets pulled, or reason
+in a way that suits debate badly — and none of that surfaces as an error, so the
+report still looks fine. After accepting, run one real session and read the
+responses. It also refuses to write a lineup with fewer than 2 debaters or 2
+judges.
+
 ## Pipeline
 
 ```
